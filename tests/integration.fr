@@ -1,0 +1,16 @@
+use tar::{TarArchive, TarEntryKind, TarWriter};
+
+#[test]
+fn integration_ustar_roundtrip() {
+    let mut w = TarWriter::new();
+    w.add_dir("./usr/bin", 0o755).unwrap();
+    w.add_file("./usr/bin/app", 0o755, b"#!/bin/sh\necho ok\n")
+        .unwrap();
+    w.add_symlink("./usr/bin/latest", "app").unwrap();
+
+    let archive = TarArchive::parse(&w.finish()).unwrap();
+    assert_eq!(archive.entries().len(), 3);
+    assert_eq!(archive.entries()[0].kind, TarEntryKind::Directory);
+    assert_eq!(archive.get("./usr/bin/app").unwrap().mode, 0o755);
+    assert_eq!(archive.get("./usr/bin/latest").unwrap().link_target, "app");
+}

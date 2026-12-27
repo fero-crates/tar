@@ -1,0 +1,12 @@
+[package]
+name = "tar"
+version = "0.1.0"
+description = "Pure-Fero deterministic POSIX ustar TAR archive reader and writer"
+license = "MIT"
+repository = "https://github.com/fero-crates/tar"
+authors = ["Fero Contributors"]
+categories = ["encoding", "filesystem"]
+keywords = ["tar", "ustar", "archive", "posix", "filesystem"]
+
+[dependencies]
+errors = "0.1"

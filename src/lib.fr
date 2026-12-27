@@ -1,0 +1,327 @@
+//! Pure-Fero deterministic POSIX `ustar` TAR archive reader and writer.
+//!
+//! Produces deterministic archives (zero mtime, `root:root` ownership, canonical `ustar` headers)
+//! supporting regular files, directories, symbolic links, and `ustar` prefix splitting for paths
+//! up to 255 bytes.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use tar::{TarArchive, TarWriter};
+//!
+//! let mut w = TarWriter::new();
+//! w.add_dir("./usr", 0o755).unwrap();
+//! w.add_file("./usr/hello.txt", 0o644, b"hello tar").unwrap();
+//! let bytes = w.finish();
+//!
+//! let archive = TarArchive::parse(&bytes).unwrap();
+//! assert_eq!(archive.entries().len(), 2);
+//! assert_eq!(archive.get("./usr/hello.txt").unwrap().data, b"hello tar");
+//! ```
+
+#![deny(missing_docs)]
+
+use errors::Error;
+
+/// Error returned while reading or writing a TAR archive.
+#[derive(Debug, Error)]
+pub enum TarError {
+    /// Invalid path, header checksum, or malformed TAR stream.
+    #[error("tar format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for TAR operations.
+pub type Result<T> = std::result::Result<T, TarError>;
+
+/// Entry kind inside a POSIX `ustar` archive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TarEntryKind {
+    /// Regular file (`'0'` or `'\0'`).
+    File,
+    /// Directory (`'5'`).
+    Directory,
+    /// Symbolic link (`'2'`).
+    Symlink,
+}
+
+/// A parsed entry from a TAR archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TarEntry {
+    /// Full entry path (joining `prefix` and `name` when present).
+    pub path: String,
+    /// Entry kind.
+    pub kind: TarEntryKind,
+    /// Unix permission bits.
+    pub mode: u32,
+    /// Symlink target (empty for non-symlinks).
+    pub link_target: String,
+    /// File payload bytes (empty for directories and symlinks).
+    pub data: Vec<u8>,
+}
+
+/// Parsed POSIX `ustar` TAR archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TarArchive {
+    entries: Vec<TarEntry>,
+}
+
+impl TarArchive {
+    /// Parses all entries from a POSIX `ustar` TAR byte slice, validating every header checksum.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use tar::{TarArchive, TarWriter};
+    ///
+    /// let mut w = TarWriter::new();
+    /// w.add_file("hello.txt", 0o644, b"world").unwrap();
+    /// let archive = TarArchive::parse(&w.finish()).unwrap();
+    /// assert_eq!(archive.get("hello.txt").unwrap().data, b"world");
+    /// ```
+    pub fn parse(bytes: &[u8]) -> Result<TarArchive> {
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos + 512 <= bytes.len() {
+            let hdr = &bytes[pos..pos + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let expected_chk = parse_octal(&hdr[148..156])?;
+            let mut computed_chk: u32 = 0;
+            for (i, &b) in hdr.iter().enumerate() {
+                computed_chk += if (148..156).contains(&i) {
+                    b' ' as u32
+                } else {
+                    b as u32
+                };
+            }
+            if computed_chk as u64 != expected_chk {
+                return Err(TarError::Format(
+                    format!(
+                    "tar header checksum mismatch (expected {expected_chk}, computed {computed_chk})"
+                ),
+                ));
+            }
+
+            let name = read_cstr(&hdr[0..100])?;
+            let prefix = read_cstr(&hdr[345..500])?;
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let mode = parse_octal(&hdr[100..108])? as u32;
+            let size = parse_octal(&hdr[124..136])? as usize;
+            let link_target = read_cstr(&hdr[157..257])?;
+            let kind = match hdr[156] {
+                b'5' => TarEntryKind::Directory,
+                b'2' => TarEntryKind::Symlink,
+                _ => TarEntryKind::File,
+            };
+
+            pos += 512;
+            if pos + size > bytes.len() {
+                return Err(TarError::Format("truncated tar entry payload".to_string()));
+            }
+            let data = if kind == TarEntryKind::File {
+                bytes[pos..pos + size].to_vec()
+            } else {
+                Vec::new()
+            };
+            let padded = size.div_ceil(512) * 512;
+            pos += padded;
+
+            entries.push(TarEntry {
+                path,
+                kind,
+                mode,
+                link_target,
+                data,
+            });
+        }
+        Ok(TarArchive { entries })
+    }
+
+    /// Returns all entries in archive order.
+    pub fn entries(&self) -> &[TarEntry] {
+        &self.entries
+    }
+
+    /// Looks up the first entry matching `path`.
+    pub fn get(&self, path: &str) -> Option<&TarEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    /// Consumes the archive and returns its owned entries.
+    pub fn into_entries(self) -> Vec<TarEntry> {
+        self.entries
+    }
+}
+
+/// Deterministic POSIX `ustar` TAR archive builder.
+#[derive(Clone, Debug, Default)]
+pub struct TarWriter {
+    buf: Vec<u8>,
+}
+
+impl TarWriter {
+    /// Creates an empty TAR archive writer.
+    pub fn new() -> TarWriter {
+        TarWriter { buf: Vec::new() }
+    }
+
+    /// Appends a directory entry (ensuring a trailing `/` on the path).
+    pub fn add_dir(&mut self, path: &str, mode: u32) -> Result<()> {
+        let dir_path = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        self.write_header(&dir_path, b'5', mode, 0, "")
+    }
+
+    /// Appends a regular file entry with Unix mode bits and payload bytes.
+    pub fn add_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
+        self.write_header(path, b'0', mode, data.len() as u64, "")?;
+        self.buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (512 - rem), 0);
+        }
+        Ok(())
+    }
+
+    /// Appends a symbolic link entry pointing to `target`.
+    pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<()> {
+        self.write_header(path, b'2', 0o777, 0, target)
+    }
+
+    /// Appends the two terminating 512-byte zero blocks and returns the archive bytes.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.buf.resize(self.buf.len() + 1024, 0);
+        self.buf
+    }
+
+    fn write_header(
+        &mut self,
+        path: &str,
+        typeflag: u8,
+        mode: u32,
+        size: u64,
+        linkname: &str,
+    ) -> Result<()> {
+        let (prefix, name) = split_ustar_path(path)?;
+        if linkname.len() > 100 {
+            return Err(TarError::Format(
+                format!(
+                "tar symlink target exceeds 100 bytes: `{linkname}`"
+            ),
+            ));
+        }
+
+        let mut hdr = [0u8; 512];
+        hdr[0..name.len()].copy_from_slice(name.as_bytes());
+        write_octal(&mut hdr[100..108], mode as u64);
+        write_octal(&mut hdr[108..116], 0);
+        write_octal(&mut hdr[116..124], 0);
+        write_octal(&mut hdr[124..136], size);
+        write_octal(&mut hdr[136..148], 0);
+        for b in &mut hdr[148..156] {
+            *b = b' ';
+        }
+        hdr[156] = typeflag;
+        hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        hdr[265..269].copy_from_slice(b"root");
+        hdr[297..301].copy_from_slice(b"root");
+        write_octal(&mut hdr[329..337], 0);
+        write_octal(&mut hdr[337..345], 0);
+        if !prefix.is_empty() {
+            hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        }
+
+        let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let chk_str = format!("{chksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk_str.as_bytes());
+
+        self.buf.extend_from_slice(&hdr);
+        Ok(())
+    }
+}
+
+fn split_ustar_path(path: &str) -> Result<(&str, &str)> {
+    if path.len() <= 100 {
+        return Ok(("", path));
+    }
+    let bytes = path.as_bytes();
+    let max_prefix = path.len().min(155);
+    let mut split_idx = None;
+    let mut i = max_prefix;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'/' && path.len() - (i + 1) <= 100 {
+            split_idx = Some(i);
+            break;
+        }
+    }
+    match split_idx {
+        Some(idx) => Ok((&path[..idx], &path[idx + 1..])),
+        None => Err(TarError::Format(
+            format!(
+            "tar path exceeds POSIX ustar limit: `{path}`"
+        ),
+        )),
+    }
+}
+
+fn write_octal(dst: &mut [u8], val: u64) {
+    let width = dst.len() - 1;
+    let s = format!("{val:0width$o}");
+    let sb = s.as_bytes();
+    let copy_len = sb.len().min(width);
+    dst[..copy_len].copy_from_slice(&sb[sb.len() - copy_len..]);
+    dst[width] = 0;
+}
+
+fn parse_octal(raw: &[u8]) -> Result<u64> {
+    let s = read_cstr(raw)?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8)
+        .map_err(|e| TarError::Format(format!("invalid octal field `{trimmed}`: {e}")))
+}
+
+fn read_cstr(raw: &[u8]) -> Result<String> {
+    let end = raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or_else(|| raw.len());
+    std::str::from_utf8(&raw[..end])
+        .map(|s| s.to_string())
+        .map_err(|e| TarError::Format(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_files_dirs_and_long_paths() {
+        let mut w = TarWriter::new();
+        w.add_dir("./usr/share", 0o755).unwrap();
+        let long_path = format!("./usr/share/{}/data.bin", "nested_segment".repeat(8));
+        w.add_file(&long_path, 0o644, b"payload").unwrap();
+        w.add_symlink("./usr/link", "share").unwrap();
+        let archive = TarArchive::parse(&w.finish()).unwrap();
+
+        assert_eq!(archive.entries().len(), 3);
+        assert_eq!(archive.entries()[0].kind, TarEntryKind::Directory);
+        assert_eq!(archive.get(&long_path).unwrap().data, b"payload");
+        assert_eq!(archive.entries()[2].kind, TarEntryKind::Symlink);
+        assert_eq!(archive.entries()[2].link_target, "share");
+    }
+}
