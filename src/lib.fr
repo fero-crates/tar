@@ -4,6 +4,9 @@
 //! supporting regular files, directories, symbolic links, and `ustar` prefix splitting for paths
 //! up to 255 bytes.
 //!
+//! The reader also follows the long names of GNU tar and pax headers, and gives a hard link out as
+//! a file with the content of its target. Devices, pipes and sparse files are an error.
+//!
 //! # Quick Start
 //!
 //! ```fero
@@ -34,10 +37,13 @@ pub enum TarError {
 /// Result alias for TAR operations.
 pub type Result<T> = std::result::Result<T, TarError>;
 
+// A hard link of 512 bytes stands for a copy of its target. This bounds the copies in one archive.
+const MAX_LINK_COPIES: usize = 1 << 30;
+
 /// Entry kind inside a POSIX `ustar` archive.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TarEntryKind {
-    /// Regular file (`'0'` or `'\0'`).
+    /// Regular file (`'0'` or `'\0'`), or a hard link to one (`'1'`).
     File,
     /// Directory (`'5'`).
     Directory,
@@ -54,7 +60,7 @@ pub struct TarEntry {
     pub kind: TarEntryKind,
     /// Unix permission bits.
     pub mode: u32,
-    /// Symlink target (empty for non-symlinks).
+    /// Target of a symlink or hard link (empty for others).
     pub link_target: String,
     /// File payload bytes (empty for directories and symlinks).
     pub data: Vec<u8>,
@@ -82,6 +88,10 @@ impl TarArchive {
     pub fn parse(bytes: &[u8]) -> Result<TarArchive> {
         let mut entries = Vec::new();
         let mut pos = 0usize;
+        // What the headers before an entry say about it, and what a global one says about all.
+        let mut next = Overrides::default();
+        let mut global = Overrides::default();
+        let mut copied = 0usize;
         while pos + 512 <= bytes.len() {
             let hdr = &bytes[pos..pos + 512];
             if hdr.iter().all(|&b| b == 0) {
@@ -104,33 +114,103 @@ impl TarArchive {
                 ));
             }
 
-            let name = read_cstr(&hdr[0..100])?;
-            let prefix = read_cstr(&hdr[345..500])?;
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
+            let typeflag = hdr[156];
+            let mut size = parse_number(&hdr[124..136])?;
+            let is_header = matches!(typeflag, b'x' | b'g' | b'L' | b'K');
+            if !is_header {
+                size = next.size.or(global.size).unwrap_or(size);
+            }
+            pos += 512;
+            let payload = usize::try_from(size)
+                .ok()
+                .and_then(|size| pos.checked_add(size))
+                .and_then(|end| bytes.get(pos..end))
+                .ok_or_else(|| TarError::Format("truncated tar entry payload".to_string()))?;
+            pos += payload.len().div_ceil(512) * 512;
+            match typeflag {
+                b'x' => {
+                    next.read_pax(payload)?;
+                    continue;
+                }
+                b'g' => {
+                    global.read_pax(payload)?;
+                    continue;
+                }
+                b'L' => {
+                    next.path = Some(read_cstr(payload)?);
+                    continue;
+                }
+                b'K' => {
+                    next.link_target = Some(read_cstr(payload)?);
+                    continue;
+                }
+                _ => {}
+            }
+
+            let over = std::mem::take(&mut next);
+            let path = match over.path.or_else(|| global.path.clone()) {
+                Some(path) => path,
+                None => {
+                    let name = read_cstr(&hdr[0..100])?;
+                    // GNU tar keeps other things in the place of the prefix.
+                    let prefix = if &hdr[257..263] == b"ustar\0" {
+                        read_cstr(&hdr[345..500])?
+                    } else {
+                        String::new()
+                    };
+                    if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    }
+                }
             };
-            let mode = parse_octal(&hdr[100..108])? as u32;
-            let size = parse_octal(&hdr[124..136])? as usize;
-            let link_target = read_cstr(&hdr[157..257])?;
-            let kind = match hdr[156] {
+            let link_target = match over.link_target.or_else(|| global.link_target.clone()) {
+                Some(target) => target,
+                None => read_cstr(&hdr[157..257])?,
+            };
+            let mode = parse_number(&hdr[100..108])? as u32;
+            let mut data = Vec::new();
+            let kind = match typeflag {
                 b'5' => TarEntryKind::Directory,
                 b'2' => TarEntryKind::Symlink,
-                _ => TarEntryKind::File,
+                // Archives from before ustar mark a directory only by its name.
+                0 if path.ends_with('/') => TarEntryKind::Directory,
+                b'0' | 0 | b'7' => {
+                    data = payload.to_vec();
+                    TarEntryKind::File
+                }
+                // A hard link that brings its own data
+                b'1' if !payload.is_empty() => {
+                    data = payload.to_vec();
+                    TarEntryKind::File
+                }
+                b'1' => {
+                    let target = entries.iter().rev().find(|e: &&TarEntry| {
+                        e.path == link_target && e.kind == TarEntryKind::File
+                    });
+                    let Some(target) = target else {
+                        return Err(TarError::Format(
+                            format!(
+                                "tar hard link `{path}`: no `{link_target}` in the archive"
+                            ),
+                        ));
+                    };
+                    copied += target.data.len();
+                    if copied > MAX_LINK_COPIES {
+                        return Err(TarError::Format(
+                            "tar hard links stand for more than 1 GiB".to_string(),
+                        ));
+                    }
+                    data = target.data.clone();
+                    TarEntryKind::File
+                }
+                other => {
+                    return Err(TarError::Format(
+                        format!("tar entry `{path}` has the unsupported type `{}`", other as char),
+                    ));
+                }
             };
-
-            pos += 512;
-            if pos + size > bytes.len() {
-                return Err(TarError::Format("truncated tar entry payload".to_string()));
-            }
-            let data = if kind == TarEntryKind::File {
-                bytes[pos..pos + size].to_vec()
-            } else {
-                Vec::new()
-            };
-            let padded = size.div_ceil(512) * 512;
-            pos += padded;
 
             entries.push(TarEntry {
                 path,
@@ -211,6 +291,11 @@ impl TarWriter {
         size: u64,
         linkname: &str,
     ) -> Result<()> {
+        if path.contains('\0') || linkname.contains('\0') {
+            return Err(TarError::Format(
+                "tar names must not contain NUL bytes".to_string(),
+            ));
+        }
         let (prefix, name) = split_ustar_path(path)?;
         if linkname.len() > 100 {
             return Err(TarError::Format(
@@ -222,11 +307,11 @@ impl TarWriter {
 
         let mut hdr = [0u8; 512];
         hdr[0..name.len()].copy_from_slice(name.as_bytes());
-        write_octal(&mut hdr[100..108], mode as u64);
-        write_octal(&mut hdr[108..116], 0);
-        write_octal(&mut hdr[116..124], 0);
-        write_octal(&mut hdr[124..136], size);
-        write_octal(&mut hdr[136..148], 0);
+        write_octal(&mut hdr[100..108], mode as u64)?;
+        write_octal(&mut hdr[108..116], 0)?;
+        write_octal(&mut hdr[116..124], 0)?;
+        write_octal(&mut hdr[124..136], size)?;
+        write_octal(&mut hdr[136..148], 0)?;
         for b in &mut hdr[148..156] {
             *b = b' ';
         }
@@ -236,8 +321,8 @@ impl TarWriter {
         hdr[263..265].copy_from_slice(b"00");
         hdr[265..269].copy_from_slice(b"root");
         hdr[297..301].copy_from_slice(b"root");
-        write_octal(&mut hdr[329..337], 0);
-        write_octal(&mut hdr[337..345], 0);
+        write_octal(&mut hdr[329..337], 0)?;
+        write_octal(&mut hdr[337..345], 0)?;
         if !prefix.is_empty() {
             hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
         }
@@ -256,11 +341,9 @@ fn split_ustar_path(path: &str) -> Result<(&str, &str)> {
         return Ok(("", path));
     }
     let bytes = path.as_bytes();
-    let max_prefix = path.len().min(155);
+    let max_prefix = (path.len() - 1).min(155);
     let mut split_idx = None;
-    let mut i = max_prefix;
-    while i > 0 {
-        i -= 1;
+    for i in (1..=max_prefix).rev() {
         if bytes[i] == b'/' && path.len() - (i + 1) <= 100 {
             split_idx = Some(i);
             break;
@@ -276,13 +359,89 @@ fn split_ustar_path(path: &str) -> Result<(&str, &str)> {
     }
 }
 
-fn write_octal(dst: &mut [u8], val: u64) {
+fn write_octal(dst: &mut [u8], val: u64) -> Result<()> {
     let width = dst.len() - 1;
     let s = format!("{val:0width$o}");
-    let sb = s.as_bytes();
-    let copy_len = sb.len().min(width);
-    dst[..copy_len].copy_from_slice(&sb[sb.len() - copy_len..]);
+    if s.len() > width {
+        return Err(TarError::Format(
+            format!("{val} does not fit into its tar header field"),
+        ));
+    }
+    dst[..width].copy_from_slice(s.as_bytes());
     dst[width] = 0;
+    Ok(())
+}
+
+/// What a pax header or a GNU long name says about the entries after it.
+#[derive(Default)]
+struct Overrides {
+    path: Option<String>,
+    link_target: Option<String>,
+    size: Option<u64>,
+}
+
+impl Overrides {
+    /// Reads records of the form `length key=value\n`, where the length counts the whole record.
+    fn read_pax(&mut self, mut raw: &[u8]) -> Result<()> {
+        let bad = || TarError::Format("invalid pax header".to_string());
+        while !raw.is_empty() {
+            let space = raw.iter().position(|b| *b == b' ').ok_or_else(bad)?;
+            let len: usize = std::str::from_utf8(&raw[..space])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(bad)?;
+            if len > raw.len() || len < space + 2 || raw[len - 1] != b'\n' {
+                return Err(bad());
+            }
+            let record = &raw[space + 1..len - 1];
+            raw = &raw[len..];
+            let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
+            let key = &record[..eq];
+            if key.starts_with(b"GNU.sparse.") {
+                return Err(TarError::Format(
+                    "tar sparse files are not supported".to_string(),
+                ));
+            }
+            if key != b"path" && key != b"linkpath" && key != b"size" {
+                continue;
+            }
+            // An empty value takes back what an earlier header said.
+            let value = std::str::from_utf8(&record[eq + 1..])
+                .map_err(|e| TarError::Format(e.to_string()))?;
+            let text = if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            };
+            if key == b"path" {
+                self.path = text;
+            } else if key == b"linkpath" {
+                self.link_target = text;
+            } else {
+                self.size = match text {
+                    Some(t) => Some(t.parse().map_err(|_| bad())?),
+                    None => None,
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A number of the header: octal digits, or binary when the first bit is set (GNU tar, for what
+/// has no room otherwise).
+fn parse_number(raw: &[u8]) -> Result<u64> {
+    if raw[0] & 0x80 == 0 {
+        return parse_octal(raw);
+    }
+    let mut value = (raw[0] & 0x7f) as u64;
+    for b in &raw[1..] {
+        if value >> 56 != 0 {
+            return Err(TarError::Format("tar number out of range".to_string()));
+        }
+        value = value << 8 | *b as u64;
+    }
+    Ok(value)
 }
 
 fn parse_octal(raw: &[u8]) -> Result<u64> {
@@ -323,5 +482,95 @@ mod tests {
         assert_eq!(archive.get(&long_path).unwrap().data, b"payload");
         assert_eq!(archive.entries()[2].kind, TarEntryKind::Symlink);
         assert_eq!(archive.entries()[2].link_target, "share");
+    }
+
+    /// One entry with the given type; `edit` may change the header before its checksum.
+    fn raw(typeflag: u8, name: &str, link: &str, data: &[u8], edit: impl Fn(&mut [u8])) -> Vec<u8> {
+        let mut w = TarWriter::new();
+        w.add_file(name, 0o644, data).unwrap();
+        let mut out = w.buf;
+        out[156] = typeflag;
+        out[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        edit(&mut out[..512]);
+        out[148..156].copy_from_slice(b"        ");
+        let sum: u32 = out[..512].iter().map(|b| *b as u32).sum();
+        out[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out
+    }
+
+    #[test]
+    fn pax_and_gnu_headers() {
+        let long = format!("dir/{}.txt", "\u{e9}".repeat(120));
+        let record = |key: &str, value: &str| {
+            let body = key.len() + value.len() + 3;
+            let mut len = body + 1;
+            while len != body + format!("{len}").len() {
+                len = body + format!("{len}").len();
+            }
+            format!("{len} {key}={value}\n")
+        };
+        let pax =
+            format!("{}{}{}", record("mtime", "1.5"), record("path", &long), record("size", "3"));
+        let mut bytes = raw(b'g', "g", "", record("comment", "x").as_bytes(), |_| {});
+        bytes.extend(raw(b'x', "PaxHeader", "", pax.as_bytes(), |_| {}));
+        // The size of the entry itself is wrong: the pax header counts.
+        bytes.extend(raw(b'0', "cut", "", b"abc", |h| h[134] = b'0'));
+        bytes.extend(raw(
+            b'K',
+            "././@LongLink",
+            "",
+            format!("{long}\0").as_bytes(),
+            |_| {},
+        ));
+        bytes.extend(raw(b'L', "././@LongLink", "", b"gnu name\0", |_| {}));
+        bytes.extend(raw(b'2', "cut", "cut", b"", |_| {}));
+        // The next one has its own name again. Its size is binary, and there is no prefix.
+        bytes.extend(raw(b'0', "own", "", b"12345", |h| {
+            h[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+            h[257..265].copy_from_slice(b"ustar  \0");
+            h[345..350].copy_from_slice(b"12345");
+        }));
+        let entries = TarArchive::parse(&bytes).unwrap().into_entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, long);
+        assert_eq!(entries[0].data, b"abc");
+        assert_eq!(entries[1].path, "gnu name");
+        assert_eq!(entries[1].link_target, long);
+        assert_eq!(entries[2].path, "own");
+        assert_eq!(entries[2].data, b"12345");
+    }
+
+    #[test]
+    fn links_and_devices() {
+        let mut bytes = raw(b'0', "a", "", b"data", |_| {});
+        bytes.extend(raw(b'1', "b", "a", b"", |_| {}));
+        let entries = TarArchive::parse(&bytes).unwrap().into_entries();
+        assert_eq!(entries[1].kind, TarEntryKind::File);
+        assert_eq!(entries[1].data, b"data");
+        assert_eq!(entries[1].link_target, "a");
+        assert!(TarArchive::parse(&raw(b'1', "b", "gone", b"", |_| {})).is_err());
+        for kind in [b'3', b'4', b'6', b'S'] {
+            assert!(TarArchive::parse(&raw(kind, "dev", "", b"", |_| {})).is_err());
+        }
+        // A size that no input can have
+        let huge = raw(b'0', "a", "", b"", |h| {
+            h[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0x7f, 255, 255, 255, 255, 255, 255, 255])
+        });
+        assert!(TarArchive::parse(&huge).is_err());
+    }
+
+    #[test]
+    fn writer_checks_names_and_numbers() {
+        let mut w = TarWriter::new();
+        assert!(w.add_file("a\0b", 0o644, b"").is_err());
+        assert!(w.add_symlink("a", "b\0c").is_err());
+        assert!(w.add_file("a", 0xffff_ffff, b"").is_err());
+        // The longest name that ustar has room for
+        let path = format!("{}/{}", "p".repeat(155), "n".repeat(100));
+        w.add_file(&path, 0o644, b"x").unwrap();
+        assert!(w.add_file(&format!("{path}n"), 0o644, b"x").is_err());
+        let archive = TarArchive::parse(&w.finish()).unwrap();
+        assert_eq!(archive.entries().len(), 1);
+        assert_eq!(archive.entries()[0].path, path);
     }
 }
